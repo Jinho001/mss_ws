@@ -61,6 +61,7 @@ def generate_launch_description():
             ),
             launch_arguments={
                 'use_sim_time': use_sim_time,
+                'namespace': namespace,
             }.items(),
         ),
     ])

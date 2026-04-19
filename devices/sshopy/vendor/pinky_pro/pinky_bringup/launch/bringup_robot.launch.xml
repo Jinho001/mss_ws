@@ -4,14 +4,16 @@
     <arg name="use_sim_time" default="False"/> 
     <arg name="wheel_radius" default="0.027"/>
     <arg name="wheel_separation" default="0.0961"/>
+    <arg name="namespace" default=""/>
 
     <include file="$(find-pkg-share pinky_description)/launch/upload_robot.launch.py">
         <arg name="use_sim_time" value="$(var use_sim_time)"/>
+        <arg name="namespace" value="$(var namespace)"/>
     </include>
 
     <include file="$(find-pkg-share sllidar_ros2)/launch/sllidar_c1_launch.py">
         <arg name="serial_port" value="/dev/ttyAMA0"/>
-        <arg name="frame_id" value="rplidar_link"/>
+        <arg name="frame_id" value="$(var namespace)/rplidar_link"/>
         <arg name="inverted" value="false"/>
         <arg name="angle_compensate" value="true"/>
         <arg name="scan_mode" value="DenseBoost"/>
