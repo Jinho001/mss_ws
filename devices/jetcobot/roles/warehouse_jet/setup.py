@@ -24,7 +24,7 @@ setup(
     },
     entry_points={
         'console_scripts': [
-            'controller_node = ware_jet.controller_node:main',
+            'controller_node = warehouse_jet.controller_node:main',
         ],
     },
 )
