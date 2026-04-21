@@ -5,9 +5,9 @@ FrontJet Control PC에서 실행.
 
 기동 노드:
   - front_jet controller_node
-      /{sshopy_ns}/arrived       구독
-      /{sshopy_ns}/load_complete 발행
-      /frontjet/joint_states     발행
+      /trigger_work          구독  (FMS → FrontJet, bridge 경유)
+      /work_complete         발행  (FrontJet → FMS, bridge 경유)
+      /frontjet/joint_states 발행
 
   - robot_state_publisher
       URDF → /tf 변환 (RViz 시각화용)
@@ -59,9 +59,6 @@ def generate_launch_description():
         name="front_jet_controller_node",
         output="screen",
         emulate_tty=True,
-        parameters=[{
-            "sshopy_namespaces": ["sshopy1", "sshopy2", "sshopy3"],
-        }],
     )
 
     robot_state_publisher_node = Node(

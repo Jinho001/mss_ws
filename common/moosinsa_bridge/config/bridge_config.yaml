@@ -1,0 +1,142 @@
+# Moosinsa Domain Bridge Configuration
+# This file defines the topics and services to be bridged between robot domains and the Main PC domain (0).
+
+# SShopy 1 (Domain 11) -> Main PC (Domain 0)
+- name: sshopy_1_bridge
+  from_domain: 11
+  to_domain: 0
+  topics:
+    # Robot to Main
+    - name: /odom
+      type: nav_msgs/msg/Odometry
+      remap: /sshopy_1/odom
+    - name: /tf
+      type: tf2_msgs/msg/TFMessage
+      remap: /tf
+    - name: /tf_static
+      type: tf2_msgs/msg/TFMessage
+      remap: /tf_static
+    - name: /scan
+      type: sensor_msgs/msg/LaserScan
+      remap: /sshopy_1/scan
+    - name: /joint_states
+      type: sensor_msgs/msg/JointState
+      remap: /sshopy_1/joint_states
+    
+    # Main to Robot
+    - name: /sshopy_1/cmd_vel
+      type: geometry_msgs/msg/Twist
+      remap: /cmd_vel
+      reversed: true
+    
+    - name: /robot_description
+      type: std_msgs/msg/String
+      remap: /sshopy_1/robot_description
+      qos:
+        durability: transient_local
+
+# SShopy 2 (Domain 12) -> Main PC (Domain 0)
+- name: sshopy_2_bridge
+  from_domain: 12
+  to_domain: 0
+  topics:
+    - name: /odom
+      type: nav_msgs/msg/Odometry
+      remap: /sshopy_2/odom
+    - name: /tf
+      type: tf2_msgs/msg/TFMessage
+      remap: /tf
+    - name: /tf_static
+      type: tf2_msgs/msg/TFMessage
+      remap: /tf_static
+    - name: /scan
+      type: sensor_msgs/msg/LaserScan
+      remap: /sshopy_2/scan
+    - name: /joint_states
+      type: sensor_msgs/msg/JointState
+      remap: /sshopy_2/joint_states
+    
+    - name: /sshopy_2/cmd_vel
+      type: geometry_msgs/msg/Twist
+      remap: /cmd_vel
+      reversed: true
+    
+    - name: /robot_description
+      type: std_msgs/msg/String
+      remap: /sshopy_2/robot_description
+      qos:
+        durability: transient_local
+
+# SShopy 3 (Domain 13) -> Main PC (Domain 0)
+- name: sshopy_3_bridge
+  from_domain: 13
+  to_domain: 0
+  topics:
+    - name: /odom
+      type: nav_msgs/msg/Odometry
+      remap: /sshopy_3/odom
+    - name: /tf
+      type: tf2_msgs/msg/TFMessage
+      remap: /tf
+    - name: /tf_static
+      type: tf2_msgs/msg/TFMessage
+      remap: /tf_static
+    - name: /scan
+      type: sensor_msgs/msg/LaserScan
+      remap: /sshopy_3/scan
+    - name: /joint_states
+      type: sensor_msgs/msg/JointState
+      remap: /sshopy_3/joint_states
+    
+    - name: /sshopy_3/cmd_vel
+      type: geometry_msgs/msg/Twist
+      remap: /cmd_vel
+      reversed: true
+    
+    - name: /robot_description
+      type: std_msgs/msg/String
+      remap: /sshopy_3/robot_description
+      qos:
+        durability: transient_local
+
+# FrontJet (Domain 14) -> Main PC (Domain 0)
+- name: frontjet_bridge
+  from_domain: 14
+  to_domain: 0
+  topics:
+    - name: /joint_states
+      type: sensor_msgs/msg/JointState
+      remap: /frontjet/joint_states
+    - name: /tf
+      type: tf2_msgs/msg/TFMessage
+      remap: /tf
+    - name: /tf_static
+      type: tf2_msgs/msg/TFMessage
+      remap: /tf_static
+    
+    - name: /robot_description
+      type: std_msgs/msg/String
+      remap: /frontjet/robot_description
+      qos:
+        durability: transient_local
+
+# WareJet (Domain 15) -> Main PC (Domain 0)
+- name: warejet_bridge
+  from_domain: 15
+  to_domain: 0
+  topics:
+    - name: /joint_states
+      type: sensor_msgs/msg/JointState
+      remap: /warejet/joint_states
+    - name: /tf
+      type: tf2_msgs/msg/TFMessage
+      remap: /tf
+    - name: /tf_static
+      type: tf2_msgs/msg/TFMessage
+      remap: /tf_static
+    
+    - name: /robot_description
+      type: std_msgs/msg/String
+      remap: /warejet/robot_description
+      qos:
+        durability: transient_local

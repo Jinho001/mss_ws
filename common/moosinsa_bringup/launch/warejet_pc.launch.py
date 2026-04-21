@@ -5,9 +5,9 @@ WareJet Control PC에서 실행.
 
 기동 노드:
   - warehouse_jet controller_node
-      /{sshopy_ns}/warejet_arrived         구독
-      /{sshopy_ns}/warejet_unload_complete 발행
-      /warejet/joint_states                발행
+      /trigger_work         구독  (FMS → WareJet, bridge 경유)
+      /work_complete        발행  (WareJet → FMS, bridge 경유)
+      /warejet/joint_states 발행
 
   - robot_state_publisher
       URDF → /tf 변환 (RViz 시각화용)
@@ -16,7 +16,6 @@ WareJet Control PC에서 실행.
   # 기본 실행
   ros2 launch moosinsa_bringup warejet_pc.launch.py
 
-  # SShopy namespace 커스텀 (쉼표 없이 리스트 문법 사용)
   ros2 launch moosinsa_bringup warejet_pc.launch.py \\
     urdf_file:=mycobot_280_pi_adaptive_gripper.urdf
 """
@@ -59,9 +58,6 @@ def generate_launch_description():
         name="ware_jet_controller_node",
         output="screen",
         emulate_tty=True,
-        parameters=[{
-            "sshopy_namespaces": ["sshopy1", "sshopy2", "sshopy3"],
-        }],
     )
 
     robot_state_publisher_node = Node(

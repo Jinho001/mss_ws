@@ -7,12 +7,22 @@ Main PC에서 실행.
 역할:
   1. POST /fitting-request HTTP 수신 (FastAPI)
      { "product_id": "...", "seat_id": "..." }
-  2. /sshopy/move Action Goal 전송 (nav2_msgs/NavigateToPose)
-  3. SShopy Result 수신 = 시착 전달 완료
+  2. 전체 시나리오 순차 실행:
+     ① SShopy → FrontJet 이동 (Nav2 Action)
+     ② FrontJet에 /frontjet/trigger_work 발행 → /frontjet/work_complete 대기
+     ③ FMS가 해당 SShopy로 /load_complete 발행
+     ④ SShopy → WareJet 이동 (Nav2 Action)
+     ⑤ WareJet에 /warejet/trigger_work 발행 → /warejet/work_complete 대기
+     ⑥ FMS가 해당 SShopy로 /warejet_unload_complete 발행
+     ⑦ SShopy → 홈(피팅룸) 복귀 (Nav2 Action)
 
-흐름:
-  HTTP 요청 → asyncio Queue → ROS2 executor → /sshopy/move Goal 전송
-  → SShopy 내부에서 FrontJet 신호 처리 → Result 수신 → 완료 로그
+브릿지 토픽 매핑 (domain_bridge_config 참조):
+  /frontjet/trigger_work  (D0) ──▶ /trigger_work          (D14)
+  /work_complete          (D14) ──▶ /frontjet/work_complete (D0)
+  /warejet/trigger_work  (D0) ──▶ /trigger_work          (D15)
+  /work_complete          (D15) ──▶ /warejet/work_complete  (D0)
+  /sshopyN/load_complete  (D0) ──▶ /load_complete          (D1N)
+  /sshopyN/warejet_unload_complete (D0) ──▶ /warejet_unload_complete (D1N)
 """
 
 import asyncio
@@ -28,15 +38,16 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from nav2_msgs.action import NavigateToPose
 from geometry_msgs.msg import PoseStamped
+from std_msgs.msg import Bool, String
 
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from pydantic import BaseModel
 
 
 # ── 시나리오 상태 ─────────────────────────────────────────────────────────────
 class ScenarioState:
-    IDLE       = "IDLE"
+    IDLE        = "IDLE"
     IN_PROGRESS = "IN_PROGRESS"
 
 
@@ -46,16 +57,33 @@ class FittingRequest(BaseModel):
     seat_id: str
 
 
-# ── SShopy 위치 정보 (robot_nodes.py 기존 좌표 그대로 사용) ──────────────────
+# ── 위치 정보 ─────────────────────────────────────────────────────────────────
 # TODO(2차): DB 또는 파라미터 서버에서 동적으로 읽어오도록 교체
 SSHOPY_LOCATIONS = {
     "frontjet": {
         "x": 1.047697012206532,
         "y": 0.4737226911736648,
-        "z": -0.715750014555285,   # orientation.z
-        "w": 0.6983565827455981,   # orientation.w
-    }
+        "z": -0.715750014555285,
+        "w": 0.6983565827455981,
+    },
+    "warejet": {
+        # TODO: 실물 맵 티칭 후 좌표 업데이트
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0,
+        "w": 1.0,
+    },
+    "home": {
+        # TODO: 피팅룸 복귀 좌표 업데이트
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0,
+        "w": 1.0,
+    },
 }
+
+# 암 로봇 작업 완료 대기 타임아웃 (초)
+ARM_WORK_TIMEOUT_SEC = 120.0
 
 
 # ── Orchestrator ROS2 Node ────────────────────────────────────────────────────
@@ -69,15 +97,63 @@ class OrchestratorNode(Node):
         self._state = ScenarioState.IDLE
         self._state_lock = threading.Lock()
 
-        # ── Action Client: /sshopy/move ────────────────────────────────────
+        # ── 파라미터 ──────────────────────────────────────────────────────────
+        self.declare_parameter("sshopy_id", "sshopy1")
+        self._sshopy_id: str = self.get_parameter("sshopy_id").value
+
+        # ── Action Client: /{sshopy_id}/move ──────────────────────────────────
         self._sshopy_client = ActionClient(
             self,
             NavigateToPose,
-            "/sshopy/move",
+            f"/{self._sshopy_id}/move",
             callback_group=self._cb_group,
         )
 
-        # ── 요청 처리 타이머 (100ms 주기로 큐 확인) ───────────────────────
+        # ── FrontJet 트리거 Publisher ──────────────────────────────────────────
+        # Bridge: (D0) /frontjet/trigger_work → (D14) /trigger_work
+        self._frontjet_trigger_pub = self.create_publisher(
+            String, "/frontjet/trigger_work", 10
+        )
+
+        # ── WareJet 트리거 Publisher ───────────────────────────────────────────
+        # Bridge: (D0) /warejet/trigger_work → (D15) /trigger_work
+        self._warejet_trigger_pub = self.create_publisher(
+            String, "/warejet/trigger_work", 10
+        )
+
+        # ── FrontJet 완료 구독 ─────────────────────────────────────────────────
+        # Bridge: (D14) /work_complete → (D0) /frontjet/work_complete
+        self._frontjet_complete_event = threading.Event()
+        self.create_subscription(
+            String,
+            "/frontjet/work_complete",
+            self._on_frontjet_work_complete,
+            10,
+            callback_group=self._cb_group,
+        )
+
+        # ── WareJet 완료 구독 ──────────────────────────────────────────────────
+        # Bridge: (D15) /work_complete → (D0) /warejet/work_complete
+        self._warejet_complete_event = threading.Event()
+        self.create_subscription(
+            String,
+            "/warejet/work_complete",
+            self._on_warejet_work_complete,
+            10,
+            callback_group=self._cb_group,
+        )
+
+        # ── SShopy 완료 신호 Publisher ─────────────────────────────────────────
+        # Bridge: (D0) /sshopyN/load_complete → (D1N) /load_complete
+        self._load_complete_pub = self.create_publisher(
+            Bool, f"/{self._sshopy_id}/load_complete", 10
+        )
+        # Bridge: (D0) /sshopyN/warejet_unload_complete → (D1N) /warejet_unload_complete
+        self._warejet_unload_pub = self.create_publisher(
+            Bool, f"/{self._sshopy_id}/warejet_unload_complete", 10
+        )
+
+        # ── 요청 처리 타이머 (100ms 주기로 큐 확인) ───────────────────────────
         self._timer = self.create_timer(
             0.1,
             self._process_queue,
@@ -85,16 +161,27 @@ class OrchestratorNode(Node):
         )
 
         self.get_logger().info("Moosinsa Orchestrator 노드 시작")
-        self.get_logger().info("  POST /fitting-request 대기 중")
-        self.get_logger().info("  /sshopy/move Action Client 준비")
+        self.get_logger().info(f"  sshopy_id: {self._sshopy_id}")
+        self.get_logger().info(f"  Action: /{self._sshopy_id}/move")
+        self.get_logger().info("  POST /fitting-request 대기 중 (port=8080)")
 
-    # ── 큐에서 요청 꺼내 시나리오 실행 ───────────────────────────────────────
+    # ── 콜백: 암 로봇 완료 ───────────────────────────────────────────────────
+
+    def _on_frontjet_work_complete(self, msg: String):
+        self.get_logger().info(f"/frontjet/work_complete 수신 (sshopy_id={msg.data})")
+        self._frontjet_complete_event.set()
+
+    def _on_warejet_work_complete(self, msg: String):
+        self.get_logger().info(f"/warejet/work_complete 수신 (sshopy_id={msg.data})")
+        self._warejet_complete_event.set()
+
+    # ── 큐에서 요청 꺼내 시나리오 실행 ──────────────────────────────────────
 
     def _process_queue(self):
         try:
             request: FittingRequest = self._request_queue.get_nowait()
         except Exception:
-            return  # 큐 비어있음
+            return
 
         with self._state_lock:
             if self._state == ScenarioState.IN_PROGRESS:
@@ -119,23 +206,66 @@ class OrchestratorNode(Node):
 
     def _run_scenario(self, request: FittingRequest):
         try:
-            success = self._send_sshopy_move("frontjet")
-            if success:
-                self.get_logger().info(
-                    f"시착 전달 완료 | product_id={request.product_id} seat_id={request.seat_id}"
-                )
-            else:
-                self.get_logger().error(
-                    f"시착 전달 실패 | product_id={request.product_id}"
-                )
+            # ① SShopy → FrontJet
+            self.get_logger().info("① SShopy → FrontJet 이동")
+            if not self._send_sshopy_move("frontjet"):
+                raise RuntimeError("SShopy → FrontJet 이동 실패")
+
+            # ② FrontJet 작업 트리거
+            self.get_logger().info("② FrontJet Pick & Place 트리거")
+            self._frontjet_complete_event.clear()
+            self._publish_trigger(self._frontjet_trigger_pub)
+
+            # ③ FrontJet 완료 대기
+            if not self._frontjet_complete_event.wait(timeout=ARM_WORK_TIMEOUT_SEC):
+                raise RuntimeError("FrontJet 작업 타임아웃")
+            self.get_logger().info("③ FrontJet 완료 — SShopy에 load_complete 발행")
+            self._publish_bool(self._load_complete_pub)
+
+            # ④ SShopy → WareJet
+            self.get_logger().info("④ SShopy → WareJet 이동")
+            if not self._send_sshopy_move("warejet"):
+                raise RuntimeError("SShopy → WareJet 이동 실패")
+
+            # ⑤ WareJet 작업 트리거
+            self.get_logger().info("⑤ WareJet Pick & Unload 트리거")
+            self._warejet_complete_event.clear()
+            self._publish_trigger(self._warejet_trigger_pub)
+
+            # ⑥ WareJet 완료 대기
+            if not self._warejet_complete_event.wait(timeout=ARM_WORK_TIMEOUT_SEC):
+                raise RuntimeError("WareJet 작업 타임아웃")
+            self.get_logger().info("⑥ WareJet 완료 — SShopy에 warejet_unload_complete 발행")
+            self._publish_bool(self._warejet_unload_pub)
+
+            # ⑦ SShopy → 홈(피팅룸) 복귀
+            self.get_logger().info("⑦ SShopy → 홈 복귀")
+            if not self._send_sshopy_move("home"):
+                raise RuntimeError("SShopy 홈 복귀 실패")
+
+            self.get_logger().info(
+                f"시착 시나리오 완료 | product_id={request.product_id} seat_id={request.seat_id}"
+            )
+
         except Exception as e:
             self.get_logger().error(f"시나리오 실행 중 오류: {e}")
         finally:
             with self._state_lock:
                 self._state = ScenarioState.IDLE
 
+    # ── 헬퍼 ─────────────────────────────────────────────────────────────────
+
+    def _publish_trigger(self, publisher):
+        msg = String()
+        msg.data = self._sshopy_id
+        publisher.publish(msg)
+
+    def _publish_bool(self, publisher):
+        msg = Bool()
+        msg.data = True
+        publisher.publish(msg)
+
     def _send_sshopy_move(self, target: str) -> bool:
-        """SShopy에 이동 Goal 전송 후 Result 대기"""
         if target not in SSHOPY_LOCATIONS:
             self.get_logger().error(f"알 수 없는 위치: {target}")
             return False
@@ -143,7 +273,7 @@ class OrchestratorNode(Node):
         self.get_logger().info(f"SShopy 이동 요청 → {target}")
 
         if not self._sshopy_client.wait_for_server(timeout_sec=5.0):
-            self.get_logger().error("/sshopy/move 서버 연결 실패 (timeout)")
+            self.get_logger().error(f"/{self._sshopy_id}/move 서버 연결 실패 (timeout)")
             return False
 
         loc = SSHOPY_LOCATIONS[target]
@@ -156,7 +286,6 @@ class OrchestratorNode(Node):
         goal_msg.pose.pose.orientation.z = loc["z"]
         goal_msg.pose.pose.orientation.w = loc["w"]
 
-        # 동기식 전송 (별도 스레드에서 실행되므로 블로킹 허용)
         future = self._sshopy_client.send_goal_async(goal_msg)
         rclpy.spin_until_future_complete(self, future, timeout_sec=10.0)
 
@@ -165,7 +294,7 @@ class OrchestratorNode(Node):
             self.get_logger().error("SShopy Goal 거절됨")
             return False
 
-        self.get_logger().info("SShopy Goal 수락됨 — 완료 대기 중...")
+        self.get_logger().info(f"SShopy Goal 수락됨 ({target}) — 완료 대기 중...")
 
         result_future = goal_handle.get_result_async()
         rclpy.spin_until_future_complete(self, result_future, timeout_sec=120.0)
@@ -173,20 +302,22 @@ class OrchestratorNode(Node):
         result = result_future.result()
         # status 4 = SUCCEEDED (nav2 기준)
         if result and result.status == 4:
-            self.get_logger().info("SShopy 이동 완료 (SUCCEEDED)")
+            self.get_logger().info(f"SShopy 이동 완료 (SUCCEEDED) → {target}")
             return True
 
-        self.get_logger().error(f"SShopy 이동 실패 (status={result.status if result else 'None'})")
+        self.get_logger().error(
+            f"SShopy 이동 실패 → {target} (status={result.status if result else 'None'})"
+        )
         return False
 
 
 # ── FastAPI 앱 ────────────────────────────────────────────────────────────────
 
-def build_app(request_queue: asyncio.Queue) -> FastAPI:
+def build_app(request_queue: queue.Queue) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        yield  # 시작/종료 훅 (필요 시 확장)
+        yield
 
     app = FastAPI(title="Moosinsa Service", lifespan=lifespan)
 
@@ -207,16 +338,12 @@ def build_app(request_queue: asyncio.Queue) -> FastAPI:
 def main(args=None):
     rclpy.init(args=args)
 
-    # ROS2 ↔ FastAPI 간 공유 큐 (thread-safe)
     request_queue: queue.Queue = queue.Queue()
-
     node = OrchestratorNode(request_queue)
 
-    # FastAPI를 별도 스레드에서 실행
     app = build_app(request_queue)
 
     def run_http():
-        # 새 이벤트 루프를 스레드 안에서 생성
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         uvicorn.run(app, host="0.0.0.0", port=8080, log_level="info")

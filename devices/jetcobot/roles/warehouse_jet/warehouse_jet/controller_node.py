@@ -6,8 +6,9 @@ Control PC에서 실행.
 
 역할:
   1. pymycobot으로 실제 로봇 joint 값 읽어서 /warejet/joint_states 발행
-  2. /{sshopy_ns}/warejet_arrived 구독 → Pick & Place 후
-     /{sshopy_ns}/warejet_unload_complete 발행
+  2. /trigger_work (String, data=sshopy_id) 구독 → Ware Pick & Unload 실행
+  3. 완료 후 /work_complete (String, data=sshopy_id) 발행
+     → FMS가 수신해 해당 SShopy에 /warejet_unload_complete 전달
 """
 
 import math
@@ -18,7 +19,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
-from std_msgs.msg import Bool
+from std_msgs.msg import String
 from sensor_msgs.msg import JointState
 from pymycobot import MyCobot280
 
@@ -65,11 +66,9 @@ class WarejetControllerNode(Node):
         # ── 파라미터 ──────────────────────────────────────────────────────────
         self.declare_parameter("port", "/dev/ttyJETCOBOT")
         self.declare_parameter("baud", 1000000)
-        self.declare_parameter("sshopy_namespaces", ["sshopy1", "sshopy2", "sshopy3"])
 
-        port       = self.get_parameter("port").value
-        baud       = self.get_parameter("baud").value
-        namespaces = self.get_parameter("sshopy_namespaces").value
+        port = self.get_parameter("port").value
+        baud = self.get_parameter("baud").value
 
         # ── pymycobot 연결 ────────────────────────────────────────────────────
         self.get_logger().info(f"WareJet 연결 중: {port} @ {baud}")
@@ -77,23 +76,20 @@ class WarejetControllerNode(Node):
         time.sleep(0.5)
         self.get_logger().info("WareJet 연결 완료")
 
-        # ── Multi-SShopy Subscriber / Publisher ───────────────────────────────
-        self._warejet_arrived_subs          = {}
-        self._warejet_unload_complete_pubs  = {}
+        # ── FMS 트리거 구독 / 완료 발행 ──────────────────────────────────────
+        # Bridge: Main PC /warejet/trigger_work → (Domain 15) /trigger_work
+        self._trigger_sub = self.create_subscription(
+            String,
+            "/trigger_work",
+            self._on_trigger_work,
+            10,
+            callback_group=self._cb_group,
+        )
+        # Bridge: (Domain 15) /work_complete → Main PC /warejet/work_complete
+        self._work_complete_pub = self.create_publisher(String, "/work_complete", 10)
 
-        for ns in namespaces:
-            self._warejet_arrived_subs[ns] = self.create_subscription(
-                Bool,
-                f"/{ns}/warejet_arrived",
-                lambda msg, ns=ns: self._on_warejet_arrived(msg, ns),
-                10,
-                callback_group=self._cb_group,
-            )
-            self._warejet_unload_complete_pubs[ns] = self.create_publisher(
-                Bool, f"/{ns}/warejet_unload_complete", 10
-            )
-            self.get_logger().info(f"  /{ns}/warejet_arrived          구독 중")
-            self.get_logger().info(f"  /{ns}/warejet_unload_complete  발행 준비")
+        self.get_logger().info("  /trigger_work 구독 중")
+        self.get_logger().info("  /work_complete 발행 준비")
 
         # ── joint_states Publisher ─────────────────────────────────────────────
         self._joint_state_pub = self.create_publisher(
@@ -165,36 +161,39 @@ class WarejetControllerNode(Node):
                 break
             time.sleep(0.1)
 
-    # ── 콜백: /{ns}/warejet_arrived ──────────────────────────────────────────
+    # ── 콜백: /trigger_work ──────────────────────────────────────────────────
 
-    def _on_warejet_arrived(self, msg: Bool, sshopy_ns: str):
-        if not msg.data:
+    def _on_trigger_work(self, msg: String):
+        sshopy_id = msg.data
+        if not sshopy_id:
+            self.get_logger().warn("/trigger_work 수신됐지만 sshopy_id가 비어있음 — 무시")
             return
+
         with self._busy_lock:
             if self._is_busy:
                 self.get_logger().warn(
-                    f"/{sshopy_ns}/warejet_arrived 수신됐지만 이미 작업 중 — 무시"
+                    f"/trigger_work({sshopy_id}) 수신됐지만 이미 작업 중 — 무시"
                 )
                 return
             self._is_busy = True
 
         self.get_logger().info(
-            f"/{sshopy_ns}/warejet_arrived 수신 → Ware Pick & Place 시작"
+            f"/trigger_work({sshopy_id}) 수신 → Ware Pick & Unload 시작"
         )
         thread = threading.Thread(
             target=self._run_ware_pick_and_place,
-            args=(sshopy_ns,),
+            args=(sshopy_id,),
             daemon=True,
         )
         thread.start()
 
     # ── Ware Pick & Place ─────────────────────────────────────────────────────
 
-    def _run_ware_pick_and_place(self, sshopy_ns: str):
+    def _run_ware_pick_and_place(self, sshopy_id: str):
         try:
             self._do_pick()
             self._do_place()
-            self._publish_warejet_unload_complete(sshopy_ns)
+            self._publish_work_complete(sshopy_id)
         except Exception as e:
             self.get_logger().error(f"Ware Pick & Place 중 오류: {e}")
         finally:
@@ -229,13 +228,11 @@ class WarejetControllerNode(Node):
 
     # ── 완료 신호 발행 ────────────────────────────────────────────────────────
 
-    def _publish_warejet_unload_complete(self, sshopy_ns: str):
-        msg = Bool()
-        msg.data = True
-        self._warejet_unload_complete_pubs[sshopy_ns].publish(msg)
-        self.get_logger().info(
-            f"/{sshopy_ns}/warejet_unload_complete 발행 → SShopy 출발"
-        )
+    def _publish_work_complete(self, sshopy_id: str):
+        msg = String()
+        msg.data = sshopy_id
+        self._work_complete_pub.publish(msg)
+        self.get_logger().info(f"/work_complete({sshopy_id}) 발행 → FMS로 전달")
 
 
 def main(args=None):
